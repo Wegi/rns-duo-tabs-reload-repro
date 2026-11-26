@@ -1,0 +1,65 @@
+diff --git a/ios/tabs/host/RNSTabsHostComponentView.mm b/ios/tabs/host/RNSTabsHostComponentView.mm
+index 84181aa79b089582453669d2382519435aeb37b0..2ccab86ea039ee2eda504b832eeda05060ce30e9 100644
+--- a/ios/tabs/host/RNSTabsHostComponentView.mm
++++ b/ios/tabs/host/RNSTabsHostComponentView.mm
+@@ -49,6 +49,7 @@ @implementation RNSTabsHostComponentView {
+   BOOL _hasModifiedTabsScreensInCurrentTransaction;
+   BOOL _hasModifiedBottomAccessoryInCurrentTransation;
+   BOOL _needsTabBarAppearanceUpdate;
++  BOOL _needsTabBarRebuild;
+ 
+   RNSTabsNavigationStateUpdateRequest *_Nullable _navStateRequest;
+ 
+@@ -138,10 +139,44 @@ - (void)didMoveToWindow
+                                                  withContainerView:self];
+     if (mountResult) {
+       [self setupViewConstraintsForController:_controller];
++      [self scheduleTabBarRebuild];
+     }
+   }
+ }
+ 
++// Patched: a controller attached after a JS reload (RCTHost reload, also Updates.reloadAsync) on the iPhone Duo's
++// outer display gets no floating tab bar, and UIKit only builds one on a size-class change or a hide/show cycle.
++// The cycle runs once, without animation and in a single run loop turn, so no frame shows the bar hidden.
++// A JS hide/show on the next frame was too early; 500 ms worked. A tabBarHidden change from JS in between is
++// such a cycle already, so the scheduled one is skipped rather than cutting into its animation.
++// Upstream issue: https://github.com/software-mansion/react-native-screens/issues/5356
++// Drop this once an upstream release handles the remount case.
++static const NSTimeInterval RNSTabBarRebuildDelay = 0.5;
++
++- (void)scheduleTabBarRebuild
++{
++#if RNS_IPHONE_OS_VERSION_AVAILABLE(18_0)
++  if (@available(iOS 18.0, *)) {
++    _needsTabBarRebuild = YES;
++    __weak auto weakSelf = self;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(RNSTabBarRebuildDelay * NSEC_PER_SEC)),
++                   dispatch_get_main_queue(),
++                   ^{
++                     auto strongSelf = weakSelf;
++                     RNSTabBarController *controller = strongSelf != nil ? strongSelf->_controller : nil;
++                     if (controller == nil || strongSelf.window == nil || strongSelf->_tabBarHidden ||
++                         !strongSelf->_needsTabBarRebuild) {
++                       return;
++                     }
++                     strongSelf->_needsTabBarRebuild = NO;
++                     [controller setTabBarHidden:YES animated:NO];
++                     [controller.view layoutIfNeeded];
++                     [controller setTabBarHidden:NO animated:NO];
++                   });
++  }
++#endif // RNS_IPHONE_OS_VERSION_AVAILABLE(18_0)
++}
++
+ #pragma mark - RNSScreenContainerDelegate
+ 
+ - (void)updateContainer
+@@ -255,6 +290,7 @@ - (void)updateProps:(const facebook::react::Props::Shared &)props
+ 
+   if (newComponentProps.tabBarHidden != oldComponentProps.tabBarHidden) {
+     _tabBarHidden = newComponentProps.tabBarHidden;
++    _needsTabBarRebuild = NO;
+ #if RNS_IPHONE_OS_VERSION_AVAILABLE(18_0)
+     if (@available(iOS 18.0, *)) {
+       // Do not animate during the first render / when it's detached from the UI.
